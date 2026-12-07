@@ -12,38 +12,54 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Fetch with production script
+      - name: Check candidate playlists
         run: |
-          command -v ffmpeg || true
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
           python3 -B - <<'PY'
+          import ipaddress
           import re
           import sys
-          from pathlib import Path
+          import time
           from urllib.error import HTTPError
+          from urllib.parse import urlsplit
 
           sys.path.insert(0, 'scripts')
-          import fetch_iptv
+          from fetch_iptv import channels, download, is_playable
 
-          original = fetch_iptv.urlopen
-          def checked(url, **options):
+          def public_input(url):
+              parts = urlsplit(url)
+              host = parts.hostname
+              if not host or parts.username or parts.password or re.search(r'(?:^|&)(?:token|auth|signature|password|key|secret|jwt|access_token)=', parts.query, re.I):
+                  return False
               try:
-                  return original(url, **options)
-              except HTTPError as error:
-                  with error:
-                      body = error.read(256)
-                  code = re.search(rb'error code: (\d{4,5})', body)
-                  if error.headers.get('server', '').lower() == 'cloudflare' and code:
-                      print(f'Cloudflare diagnostic: HTTP {error.code}, code {code[1].decode()}', flush=True)
-                  raise
+                  return ipaddress.ip_address(host).is_global
+              except ValueError:
+                  return '.' in host
 
-          fetch_iptv.urlopen = checked
-          output = Path('data/private-export/tonkiang.m3u')
-          try:
-              count = fetch_iptv.update(output, ())
-          except RuntimeError as error:
-              print(error, file=sys.stderr)
-              raise SystemExit(1)
-          finally:
-              print(f'M3U file exists: {output.is_file()}', flush=True)
-          print(f'Wrote {count} channel entries')
+          any_pass = False
+          for label, url in (
+              ('iptv-org', 'https://iptv-org.github.io/iptv/countries/cn.m3u'),
+              ('ibert', 'https://m3u.ibert.me/o_s_cn_cgtn.m3u'),
+              ('zbds-github', 'https://raw.githubusercontent.com/vbskycn/iptv/refs/heads/master/tv/iptv4.m3u'),
+              ('juwan-guovin', 'https://cdn.jsdelivr.net/gh/Guovin/iptv-api@gd/output/result.m3u'),
+          ):
+              try:
+                  final, body = download(url)
+              except (OSError, ValueError) as err:
+                  code = err.code if isinstance(err, HTTPError) else type(err).__name__
+                  print(f'Candidate {label}: download failed ({code})', flush=True)
+                  continue
+              entries = dict(channels(body, final))
+              eligible = [stream for stream in entries if public_input(stream)]
+              samples = [eligible[i * len(eligible) // min(3, len(eligible))] for i in range(min(3, len(eligible)))]
+              count = 0
+              for stream in samples:
+                  count += is_playable(stream)
+                  time.sleep(0.35)
+              any_pass |= bool(count)
+              print(f'Candidate {label}: {len(entries)} parsed, {count}/{len(samples)} decoded', flush=True)
+          sys.exit(0 if any_pass else 1)
           PY
