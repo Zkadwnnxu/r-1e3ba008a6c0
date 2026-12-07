@@ -1,0 +1,49 @@
+name: Source check
+on:
+  push:
+    branches: [codex/runner-check]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch with production script
+        run: |
+          command -v ffmpeg || true
+          python3 -B - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          from urllib.error import HTTPError
+
+          sys.path.insert(0, 'scripts')
+          import fetch_iptv
+
+          original = fetch_iptv.urlopen
+          def checked(url, **options):
+              try:
+                  return original(url, **options)
+              except HTTPError as error:
+                  with error:
+                      body = error.read(256)
+                  code = re.search(rb'error code: (\d{4,5})', body)
+                  if error.headers.get('server', '').lower() == 'cloudflare' and code:
+                      print(f'Cloudflare diagnostic: HTTP {error.code}, code {code[1].decode()}', flush=True)
+                  raise
+
+          fetch_iptv.urlopen = checked
+          output = Path('data/private-export/tonkiang.m3u')
+          try:
+              count = fetch_iptv.update(output, ())
+          except RuntimeError as error:
+              print(error, file=sys.stderr)
+              raise SystemExit(1)
+          finally:
+              print(f'M3U file exists: {output.is_file()}', flush=True)
+          print(f'Wrote {count} channel entries')
+          PY
