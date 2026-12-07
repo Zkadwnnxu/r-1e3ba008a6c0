@@ -1,65 +1,51 @@
-name: Source check
+name: Check worldwide playlist
+
 on:
+  schedule:
+    - cron: '0 2 * * *'
+      timezone: Asia/Shanghai
   push:
     branches: [codex/runner-check]
+  pull_request:
+    paths:
+      - '.github/workflows/update_iptv.yml'
+      - 'scripts/fetch_iptv.py'
+      - 'scripts/test_fetch_iptv.py'
+
 permissions:
   contents: read
+
+concurrency:
+  group: tonkiang-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  check:
+  update:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check candidate playlists
+      - name: Test playlist handling
+        run: python3 -B -m unittest discover -s scripts -p test_fetch_iptv.py
+      - name: Ensure FFmpeg is available
+        if: github.event_name != 'pull_request'
         run: |
           if ! command -v ffmpeg >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y ffmpeg
           fi
-          python3 -B - <<'PY'
-          import ipaddress
-          import re
-          import sys
-          import time
-          from urllib.error import HTTPError
-          from urllib.parse import urlsplit
-
-          sys.path.insert(0, 'scripts')
-          from fetch_iptv import channels, download, is_playable
-
-          def public_input(url):
-              parts = urlsplit(url)
-              host = parts.hostname
-              if not host or parts.username or parts.password or re.search(r'(?:^|&)(?:token|auth|signature|password|key|secret|jwt|access_token)=', parts.query, re.I):
-                  return False
-              try:
-                  return ipaddress.ip_address(host).is_global
-              except ValueError:
-                  return '.' in host
-
-          any_pass = False
-          for label, url in (
-              ('iptv-org', 'https://iptv-org.github.io/iptv/countries/cn.m3u'),
-              ('ibert', 'https://m3u.ibert.me/o_s_cn_cgtn.m3u'),
-              ('zbds-github', 'https://raw.githubusercontent.com/vbskycn/iptv/refs/heads/master/tv/iptv4.m3u'),
-              ('juwan-guovin', 'https://cdn.jsdelivr.net/gh/Guovin/iptv-api@gd/output/result.m3u'),
-          ):
-              try:
-                  final, body = download(url)
-              except (OSError, ValueError) as err:
-                  code = err.code if isinstance(err, HTTPError) else type(err).__name__
-                  print(f'Candidate {label}: download failed ({code})', flush=True)
-                  continue
-              entries = dict(channels(body, final))
-              eligible = [stream for stream in entries if public_input(stream)]
-              samples = [eligible[i * len(eligible) // min(3, len(eligible))] for i in range(min(3, len(eligible)))]
-              count = 0
-              for stream in samples:
-                  count += is_playable(stream)
-                  time.sleep(0.35)
-              any_pass |= bool(count)
-              print(f'Candidate {label}: {len(entries)} parsed, {count}/{len(samples)} decoded', flush=True)
-          sys.exit(0 if any_pass else 1)
-          PY
+      - name: Fetch playlist
+        if: github.event_name != 'pull_request'
+        env:
+          IPTV_SOURCE_URLS: ${{ secrets.IPTV_SOURCE_URLS }}
+        run: python3 scripts/fetch_iptv.py --worldwide --output data/worldwide.m3u
+      - name: Save playlist file
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: worldwide-playlist
+          path: data/worldwide.m3u
+          retention-days: 7
+          if-no-files-found: error
