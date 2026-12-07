@@ -20,7 +20,6 @@ concurrency:
 
 jobs:
   update:
-    if: github.event.repository.private == true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -41,7 +40,7 @@ jobs:
         env:
           IPTV_SOURCE_URLS: ${{ secrets.IPTV_SOURCE_URLS }}
         run: python3 scripts/fetch_iptv.py
-      - name: Save private playlist
+      - name: Save playlist file
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
