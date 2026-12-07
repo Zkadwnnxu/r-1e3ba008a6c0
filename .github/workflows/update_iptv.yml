@@ -1,0 +1,51 @@
+name: Update Tonkiang playlist
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+      timezone: Asia/Shanghai
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/update_iptv.yml'
+      - 'scripts/fetch_iptv.py'
+      - 'scripts/test_fetch_iptv.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tonkiang-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.event.repository.private == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test playlist handling
+        run: python3 -B -m unittest discover -s scripts -p test_fetch_iptv.py
+      - name: Ensure FFmpeg is available
+        if: github.event_name != 'pull_request'
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+      - name: Fetch playlist
+        if: github.event_name != 'pull_request'
+        env:
+          IPTV_SOURCE_URLS: ${{ secrets.IPTV_SOURCE_URLS }}
+        run: python3 scripts/fetch_iptv.py
+      - name: Save private playlist
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tonkiang-playlist
+          path: data/private-export/tonkiang.m3u
+          retention-days: 7
+          if-no-files-found: error
