@@ -8,6 +8,34 @@ import fetch_iptv
 
 
 class FetchIPTVTest(unittest.TestCase):
+    def test_worldwide_keeps_country_groups_and_unsampled_entries(self):
+        primary, secondary = 'https://example.com/global', 'https://example.com/extra'
+        documents = {
+            primary: (primary, '#EXTM3U\n'
+                      '#EXTINF:-1 group-title="France",France\nhttps://example.com/one\n'
+                      '#EXTINF:-1 group-title="Canada",Canada\nhttps://example.com/one\n'
+                      '#EXTINF:-1 group-title="Japan",Japan\nhttps://example.com/two\n'),
+            secondary: (secondary, '#EXTM3U\n'
+                        '#EXTINF:-1,Duplicate\nhttps://example.com/one\n'
+                        '#EXTINF:-1,Extra\nhttps://example.com/three\n'
+                        '#EXTINF:-1,Private\nhttp://192.168.1.1/private\n'
+                        '#EXTINF:-1,Credential\nhttps://example.com/four?token=abc\n'),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fetch_iptv, 'download', documents.__getitem__), \
+                patch.object(fetch_iptv, 'is_playable', return_value=False) as probe:
+            output = Path(tmp) / 'playlist.m3u'
+            self.assertEqual(fetch_iptv.update(output, (primary, secondary), worldwide=True), 4)
+            self.assertEqual(probe.call_count, 3)
+            text = output.read_text(encoding='utf-8')
+            self.assertIn('group-title="France"', text)
+            self.assertIn('group-title="Canada"', text)
+            self.assertIn('group-title="Japan"', text)
+            self.assertIn('Extra\nhttps://example.com/three', text)
+            self.assertNotIn('Duplicate', text)
+            self.assertNotIn('192.168.1.1', text)
+            self.assertNotIn('token=', text)
+
     def test_ffmpeg_errors_and_timeouts_fail_the_probe(self):
         url = 'https://example.com/live.m3u8'
         results = [CompletedProcess([], 0), CompletedProcess([], 1), TimeoutExpired([], 8)]

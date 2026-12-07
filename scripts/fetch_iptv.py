@@ -1,9 +1,11 @@
+import argparse
+import ipaddress
 import os
+import re
 import subprocess
 import sys
 import time
 from html.parser import HTMLParser
-from itertools import islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError
@@ -15,8 +17,18 @@ SOURCE_PAGES = (
     'https://tonkiang.us/iptvproxy.php',
     'https://tonkiang.us/iptvhotelx.php',
 )
+WORLDWIDE_SOURCES = (
+    'https://iptv-org.github.io/iptv/index.country.m3u',
+    'https://m3u.ibert.me/o_all.m3u',
+    'https://m3u.ibert.me/all.m3u',
+    'https://cdn.jsdelivr.net/gh/Guovin/iptv-api@gd/output/result.m3u',
+    'https://raw.githubusercontent.com/vbskycn/iptv/refs/heads/master/tv/iptv4.m3u',
+)
+COUNTRY_GROUP = re.compile(r'\bgroup-title="([^"]*)"')
+SENSITIVE_QUERY = re.compile(r'(?:^|&)(?:access_token|auth|jwt|key|password|secret|signature|token)=', re.I)
 MAX_DOWNLOAD = 5 * 1024 * 1024
 MAX_PROBES = 60
+WORLDWIDE_PROBES = 12
 PROBE_TIMEOUT = 8
 
 
@@ -97,52 +109,89 @@ def is_playable(url):
         raise RuntimeError('FFmpeg is required to check channel playback') from None
 
 
-def update(output, direct_urls):
+def public_stream(url):
+    parts = urlsplit(url)
+    host = parts.hostname
+    if not host or parts.username or parts.password or SENSITIVE_QUERY.search(parts.query):
+        return False
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return '.' in host and not host.endswith(('.local', '.localhost', '.internal'))
+
+
+def update(output, direct_urls, *, worldwide=False):
     entries = {}
-    for index, url in enumerate(direct_urls or SOURCE_PAGES, start=1):
+    seen_urls = set()
+    sources = direct_urls or (WORLDWIDE_SOURCES if worldwide else SOURCE_PAGES)
+    for index, url in enumerate(sources, start=1):
         try:
-            found = source_channels(url, discover=not direct_urls)
+            found = source_channels(url, discover=not direct_urls and not worldwide)
         except (OSError, ValueError) as error:
             detail = f' (HTTP {error.code})' if isinstance(error, HTTPError) else ''
             print(f'Source {index}: unable to fetch a playlist{detail}', file=sys.stderr)
             continue
         if not found:
             print(f'Source {index}: no channel entries in the response', file=sys.stderr)
+        elif worldwide:
+            print(f'Source {index}: found {len(found)} entries')
         for stream_url, info in found:
-            entries.setdefault(stream_url, info)
+            if worldwide and not public_stream(stream_url):
+                continue
+            if stream_url in seen_urls and (not worldwide or index != 1):
+                continue
+            group = COUNTRY_GROUP.search(info) if worldwide and index == 1 else None
+            entries.setdefault((stream_url, group[1] if group else ''), info)
+            seen_urls.add(stream_url)
 
     if not entries:
         raise RuntimeError('No channel entries were found. Check the source or configure a direct subscription.')
 
-    playable = {}
-    for index, (url, info) in enumerate(islice(entries.items(), MAX_PROBES)):
+    unique_urls = list(dict.fromkeys(url for url, _ in entries))
+    if worldwide:
+        count = min(len(unique_urls), WORLDWIDE_PROBES)
+        sample = [unique_urls[index * len(unique_urls) // count] for index in range(count)]
+    else:
+        sample = unique_urls[:MAX_PROBES]
+    playable = set()
+    for index, url in enumerate(sample):
         if index:
             time.sleep(0.3)
         if is_playable(url):
-            playable[url] = info
-    print(f'Checked {min(len(entries), MAX_PROBES)} of {len(entries)} unique streams')
-    if not playable:
+            playable.add(url)
+    print(f'Decoded {len(playable)} of {len(sample)} sampled streams ({len(unique_urls)} unique addresses)')
+    if not worldwide and not playable:
         raise RuntimeError('No playable channels passed the FFmpeg checks.')
+    playlist = [(url, info) for (url, _), info in entries.items() if worldwide or url in playable]
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=output.parent, delete=False, mode='w', encoding='utf-8', newline='\n') as temp:
         temp_path = Path(temp.name)
         try:
             temp.write('#EXTM3U\n')
-            for url, info in playable.items():
+            if worldwide:
+                temp.write('# FFmpeg checked a sample. Playback is not verified for every entry.\n')
+                if not direct_urls:
+                    for source in WORLDWIDE_SOURCES:
+                        temp.write(f'# Source: {source}\n')
+            for url, info in playlist:
                 temp.write(f'{info}\n{url}\n')
             temp.close()
             temp_path.replace(output)
         finally:
             temp.close()
             temp_path.unlink(missing_ok=True)
-    return len(playable)
+    return len(playlist)
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Fetch and check IPTV playlists')
+    parser.add_argument('--worldwide', action='store_true', help='keep the complete global playlist and sample playback')
+    parser.add_argument('--output', type=Path, default=Path('data/private-export/tonkiang.m3u'))
+    args = parser.parse_args()
     direct_urls = tuple(os.environ.pop('IPTV_SOURCE_URLS', '').split())
     try:
-        count = update(Path('data/private-export/tonkiang.m3u'), direct_urls)
+        count = update(args.output, direct_urls, worldwide=args.worldwide)
     except (RuntimeError, OSError) as error:
         print(error if isinstance(error, RuntimeError) else 'Unable to write playlist', file=sys.stderr)
         sys.exit(1)
